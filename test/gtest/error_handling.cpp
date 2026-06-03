@@ -16,6 +16,7 @@
  */
 
 #include <algorithm>
+#include <variant>
 #include <gtest/gtest.h>
 #include <nixl_types.h>
 #include "common.h"
