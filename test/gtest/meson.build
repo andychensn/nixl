@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-gtest_dep = dependency('gtest', version : '>=1.11.0', required : false)
+gtest_dep = dependency('gtest', version : '>=1.10.0', required : false)
 
 if not gtest_dep.found()
     message('GTest not found, skipping gtest build')
@@ -50,6 +50,23 @@ endif
 
 if libfabric_dep.found()
     cpp_flags += '-DHAVE_LIBFABRIC'
+endif
+
+# RDU device memory allocator (SambaNova)
+rdu_alloc_inc_path = get_option('rdu_alloc_inc_path')
+rdu_alloc_lib_path = get_option('rdu_alloc_lib_path')
+rdu_inc_dirs = []
+rdu_alloc_dep = []
+if rdu_alloc_lib_path != '' and rdu_alloc_inc_path != ''
+    rdu_alloc_lib = cpp.find_library('rdu_alloc', dirs: [rdu_alloc_lib_path], required: false)
+    if rdu_alloc_lib.found()
+        rdu_inc_dirs = [include_directories(rdu_alloc_inc_path)]
+        rdu_alloc_dep = [rdu_alloc_lib]
+        cpp_flags += '-DHAVE_RDU'
+        message('RDU device memory support enabled for gtests')
+    else
+        warning('librdu_alloc not found at ' + rdu_alloc_lib_path + '; RDU tests disabled')
+    endif
 endif
 
 if get_option('test_all_plugins')
@@ -91,9 +108,9 @@ endif
 
 test_exe = executable('gtest',
     sources : gtest_sources,
-    include_directories: [nixl_inc_dirs, utils_inc_dirs, device_api_inc],
+    include_directories: [nixl_inc_dirs, utils_inc_dirs, device_api_inc, rdu_inc_dirs],
     cpp_args : cpp_flags,
-    dependencies : [nixl_dep, nixl_common_dep, cuda_dependencies, device_api_dep, gtest_dep, gmock_dep, absl_strings_dep, absl_time_dep, ucx_hw_warning_dep, file_utils_interface],
+    dependencies : [nixl_dep, nixl_common_dep, cuda_dependencies, device_api_dep, gtest_dep, gmock_dep, absl_strings_dep, absl_time_dep, ucx_hw_warning_dep, file_utils_interface, rdu_alloc_dep],
     link_with: [nixl_build_lib],
     install : true
 )

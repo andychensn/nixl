@@ -36,6 +36,9 @@
 #ifdef HAVE_CUDA
 #include <cuda_runtime.h>
 #endif
+#if HAVE_RDU
+#include "rdu_alloc.h"
+#endif
 
 constexpr auto min_chrono_time = std::chrono::steady_clock::time_point::min();
 
@@ -43,10 +46,11 @@ namespace gtest {
 
 class MemBuffer : std::shared_ptr<void> {
 public:
-    MemBuffer(size_t size, nixl_mem_t mem_type = DRAM_SEG) :
-        std::shared_ptr<void>(allocate(size, mem_type),
-                              [mem_type](void *ptr) {
-                                  release(ptr, mem_type);
+    MemBuffer(size_t size, nixl_mem_t mem_type = DRAM_SEG,
+              bool use_rdu_alloc = false, uint32_t rdu_id = 0) :
+        std::shared_ptr<void>(allocate(size, mem_type, use_rdu_alloc, rdu_id),
+                              [mem_type, use_rdu_alloc, rdu_id](void *ptr) {
+                                  release(ptr, mem_type, use_rdu_alloc, rdu_id);
                               }),
         size(size)
     {
@@ -63,34 +67,43 @@ public:
     }
 
 private:
-    static void *allocate(size_t size, nixl_mem_t mem_type)
+    static void *allocate(size_t size, nixl_mem_t mem_type,
+                          bool use_rdu_alloc, uint32_t rdu_id)
     {
         switch (mem_type) {
         case DRAM_SEG:
             return malloc(size);
-#ifdef HAVE_CUDA
         case VRAM_SEG:
-            void *ptr;
-            return cudaSuccess == cudaMalloc(&ptr, size)? ptr : nullptr;
+#if HAVE_RDU
+            if (use_rdu_alloc)
+                return rdu_malloc(rdu_id, size, RDU_MEM_HBM);
 #endif
+#ifdef HAVE_CUDA
+            { void *ptr; return cudaSuccess == cudaMalloc(&ptr, size) ? ptr : nullptr; }
+#endif
+            return nullptr;
         default:
-            return nullptr; // TODO
+            return nullptr;
         }
     }
 
-    static void release(void *ptr, nixl_mem_t mem_type)
+    static void release(void *ptr, nixl_mem_t mem_type,
+                        bool use_rdu_alloc, uint32_t rdu_id)
     {
         switch (mem_type) {
         case DRAM_SEG:
             free(ptr);
             break;
-#ifdef HAVE_CUDA
         case VRAM_SEG:
-            cudaFree(ptr);
-            break;
+#if HAVE_RDU
+            if (use_rdu_alloc) { rdu_free(rdu_id, ptr); return; }
 #endif
+#ifdef HAVE_CUDA
+            cudaFree(ptr);
+#endif
+            break;
         default:
-            return; // TODO
+            break;
         }
     }
 
@@ -656,6 +669,89 @@ NIXL_INSTANTIATE_TEST(ucx, TestTransfer, "UCX", true, 2, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_no_pt, TestTransfer, "UCX", false, 2, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_threadpool, TestTransfer, "UCX", true, 6, 4, "");
 NIXL_INSTANTIATE_TEST(ucx_threadpool_no_pt, TestTransfer, "UCX", false, 6, 4, "");
+
+#if HAVE_RDU
+/*
+ * TestTransferRdu: RDU HBM ↔ host DRAM transfers through the UCT RDU plugin.
+ * Memory is allocated via rdu_alloc (BAR2 host VA) and registered with NIXL
+ * as VRAM_SEG — the UCT plugin's detect_memory_type + mem_reg path handles it.
+ * Tests are skipped when rdu_alloc_init fails (no RDU hardware).
+ */
+class TestTransferRdu : public TestTransfer {
+protected:
+    void SetUp() override {
+        if (rdu_alloc_init() != 0) {
+            GTEST_SKIP() << "rdu_alloc_init failed (no RDU hardware or NRM unavailable)";
+            return;
+        }
+        rdu_initialized = true;
+        TestTransfer::SetUp();
+    }
+
+    void TearDown() override {
+        TestTransfer::TearDown();
+        if (rdu_initialized) {
+            rdu_alloc_fini();
+            rdu_initialized = false;
+        }
+    }
+
+    void createRduMem(nixlAgent &agent, size_t size, size_t count,
+                      uint32_t rdu_id, std::vector<MemBuffer> &out) {
+        for (size_t i = 0; i < count; i++)
+            out.emplace_back(size, VRAM_SEG, /*use_rdu_alloc=*/true, rdu_id);
+        registerMem(agent, out, VRAM_SEG);
+    }
+
+private:
+    bool rdu_initialized = false;
+};
+
+/* RDU HBM → host DRAM write */
+TEST_P(TestTransferRdu, RduHbmToHost)
+{
+    constexpr size_t   size   = 64 * 1024;
+    constexpr size_t   count  = 4;
+    constexpr uint32_t rdu_id = 0;
+
+    std::vector<MemBuffer> src_bufs, dst_bufs;
+    createRduMem(getAgent(0), size, count, rdu_id, src_bufs);
+    createRegisteredMem(getAgent(1), size, count, DRAM_SEG, dst_bufs);
+
+    exchangeMD(0, 1);
+    doTransfer(getAgent(0), getAgentName(0),
+               getAgent(1), getAgentName(1),
+               size, count, /*repeat=*/1, /*threads=*/1,
+               VRAM_SEG, src_bufs, DRAM_SEG, dst_bufs);
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), src_bufs, VRAM_SEG);
+    deregisterMem(getAgent(1), dst_bufs, DRAM_SEG);
+}
+
+/* Host DRAM → RDU HBM write */
+TEST_P(TestTransferRdu, HostToRduHbm)
+{
+    constexpr size_t   size   = 64 * 1024;
+    constexpr size_t   count  = 4;
+    constexpr uint32_t rdu_id = 0;
+
+    std::vector<MemBuffer> src_bufs, dst_bufs;
+    createRegisteredMem(getAgent(0), size, count, DRAM_SEG, src_bufs);
+    createRduMem(getAgent(1), size, count, rdu_id, dst_bufs);
+
+    exchangeMD(0, 1);
+    doTransfer(getAgent(0), getAgentName(0),
+               getAgent(1), getAgentName(1),
+               size, count, 1, 1,
+               DRAM_SEG, src_bufs, VRAM_SEG, dst_bufs);
+    invalidateMD(0, 1);
+    deregisterMem(getAgent(0), src_bufs, DRAM_SEG);
+    deregisterMem(getAgent(1), dst_bufs, VRAM_SEG);
+}
+
+NIXL_INSTANTIATE_TEST(ucx_rdu, TestTransferRdu, "UCX", true, 2, 0, "");
+NIXL_INSTANTIATE_TEST(ucx_rdu_no_pt, TestTransferRdu, "UCX", false, 2, 0, "");
+#endif /* HAVE_RDU */
 
 NIXL_INSTANTIATE_TEST(ucx_telemetry, TestTransferTelemetry, "UCX", true, 2, 0, "");
 NIXL_INSTANTIATE_TEST(ucx_telemetry_no_pt, TestTransferTelemetry, "UCX", false, 2, 0, "");
